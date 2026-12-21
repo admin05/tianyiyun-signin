@@ -8,8 +8,8 @@ const https = require("node:https");
 const zlib = require("node:zlib");
 const { sendNotify } = require("./notify");
 
-const LOGIN_REDIRECT_URL = "https://m.cloud.189.cn/zt/2024/grow-guide/index.html";
-const LOGIN_PAGE = `https://m.cloud.189.cn/udb/udb_login.jsp?pageId=1&pageKey=default&clientType=wap&redirectURL=${encodeURIComponent(LOGIN_REDIRECT_URL)}`;
+const LOGIN_REDIRECT_URL = "https://cloud.189.cn/main.action";
+const LOGIN_PAGE = `https://cloud.189.cn/api/portal/loginUrl.action?redirectURL=${encodeURIComponent(LOGIN_REDIRECT_URL)}`;
 const LOGIN_SUBMIT = "https://open.e.189.cn/api/logbox/oauth2/loginSubmit.do";
 const SIGN_USER_AGENT =
   "Mozilla/5.0 (Linux; Android 5.1.1; SM-G930K Build/NRD90M; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/74.0.3729.136 Mobile Safari/537.36 Ecloud/8.6.3 Android/22 clientId/355325117317828 clientModel/SM-G930K imsi/460071114317824 clientChannelId/qq proVersion/1.0.6";
@@ -88,33 +88,6 @@ function sleep(ms) {
 
 function randomInt(min, max) {
   return Math.floor(Math.random() * (max - min + 1)) + min;
-}
-
-function mustMatch(text, regexp, label) {
-  const match = text.match(regexp);
-  if (!match) throw new Error(`未找到 ${label}`);
-  return match[1] || match[0];
-}
-
-function inputValueById(html, id, label) {
-  for (const tag of html.match(/<input\b[^>]*>/gi) || []) {
-    const attributes = new Map();
-    const attributePattern = /([^\s=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
-    let match;
-
-    while ((match = attributePattern.exec(tag))) {
-      attributes.set(
-        match[1].toLowerCase(),
-        match[2] ?? match[3] ?? match[4] ?? "",
-      );
-    }
-
-    if (attributes.get("id") === id && attributes.get("value")) {
-      return attributes.get("value");
-    }
-  }
-
-  throw new Error(`未找到 ${label}`);
 }
 
 class Session {
@@ -332,69 +305,92 @@ function rsaEncode(publicKeyBody, value) {
   return b64ToHex(encrypted.toString("base64"));
 }
 
-function buildPasswordLoginUrl(autoLoginUrl) {
-  const loginUrl = new URL(autoLoginUrl);
-  loginUrl.pathname = loginUrl.pathname.replace(/\/index\.html$/, "/login.html");
-  loginUrl.searchParams.set("protocol", loginUrl.protocol.replace(":", ""));
-  loginUrl.searchParams.set("showback", "true");
-  return loginUrl.toString();
-}
-
-function buildAppConfUrl(pageUrl) {
-  const target = new URL(pageUrl);
-  return new URL(`/api/logbox/oauth2/wap/appConf.do${target.search}`, target.origin).toString();
-}
-
 async function login(username, password) {
   console.log("正在执行登录流程...");
   const session = new Session();
 
-  const tokenPage = await session.text(LOGIN_PAGE);
-  const dynamicUrl = mustMatch(tokenPage, /https?:\/\/[^\s'"]+/, "动态登录页");
-  await session.text(dynamicUrl);
-  const loginUrl = buildPasswordLoginUrl(session.lastUrl || dynamicUrl);
-  const loginPage = await session.text(loginUrl);
-  const rsaKey = inputValueById(loginPage, "j_rsaKey", "RSA 公钥");
+  await session.text(LOGIN_PAGE);
+  const loginUrl = new URL(session.lastUrl || LOGIN_PAGE);
+  const appId = loginUrl.searchParams.get("appId");
+  const lt = loginUrl.searchParams.get("lt") || "";
+  const reqId = loginUrl.searchParams.get("reqId") || "";
+  if (!appId) throw new Error("登录接口未返回 appId");
+
+  const commonHeaders = {
+    "User-Agent": SIGN_USER_AGENT,
+    Referer: loginUrl.toString(),
+    Origin: "https://open.e.189.cn",
+    lt,
+    reqid: reqId,
+  };
   const config = await session.json(
-    buildAppConfUrl(session.lastUrl || loginUrl),
-    { method: "POST" },
+    "https://open.e.189.cn/api/logbox/oauth2/appConf.do",
+    {
+      method: "POST",
+      headers: {
+        ...commonHeaders,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({ version: "2.0", appKey: appId }),
+    },
   );
   if (String(config.result) !== "0" || !config.data) {
     throw new Error(config.msg || "登录配置获取失败");
   }
 
+  const encryption = await session.json(
+    "https://open.e.189.cn/api/logbox/config/encryptConf.do",
+    {
+      method: "POST",
+      headers: {
+        ...commonHeaders,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({ appId }),
+    },
+  );
+  if (String(encryption.result) !== "0" || !encryption.data?.pubKey) {
+    throw new Error(encryption.msg || "登录接口未返回 RSA 公钥");
+  }
+
   const loginConfig = config.data;
+  const rsaPrefix = encryption.data.pre || "{RSA}";
 
   const body = new URLSearchParams({
+    version: "v2.0",
+    apToken: "",
     apptype: "wap",
-    appKey: "cloud",
+    appKey: appId,
     accountType: loginConfig.accountType || "02",
-    dynamicCheck: "false",
-    userName: `{RSA}${rsaEncode(rsaKey, username)}`,
-    epd: `{RSA}${rsaEncode(rsaKey, password)}`,
+    dynamicCheck: "FALSE",
+    userName: `${rsaPrefix}${rsaEncode(encryption.data.pubKey, username)}`,
+    epd: `${rsaPrefix}${rsaEncode(encryption.data.pubKey, password)}`,
+    captchaType: "",
+    smsValidateCode: "",
     validateCode: "",
     captchaToken: "",
-    returnUrl: encodeURIComponent(loginConfig.returnUrl || ""),
+    returnUrl: loginConfig.returnUrl || "",
+    mailSuffix: loginConfig.mailSuffix || "",
+    clientType: String(loginConfig.clientType || ""),
+    cb_SaveName: "3",
     isConfigurable: "true",
     isOauth2: String(loginConfig.isOauth2 ?? true),
     state: loginConfig.state || "",
     paramId: loginConfig.paramId || "",
     lt: loginConfig.lt || "",
-    REQID: loginConfig.reqId || "",
   });
 
   const result = await session.json(LOGIN_SUBMIT, {
     method: "POST",
     headers: {
+      ...commonHeaders,
       "Content-Type": "application/x-www-form-urlencoded",
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:74.0) Gecko/20100101 Firefox/76.0",
-      Referer: loginUrl,
-      REQID: loginConfig.reqId || "",
+      REQID: loginConfig.reqId || reqId,
     },
     body,
   });
 
-  if (result.result !== 0) {
+  if (String(result.result) !== "0") {
     throw new Error(result.msg || "登录失败");
   }
 
