@@ -96,6 +96,27 @@ function mustMatch(text, regexp, label) {
   return match[1] || match[0];
 }
 
+function inputValueById(html, id, label) {
+  for (const tag of html.match(/<input\b[^>]*>/gi) || []) {
+    const attributes = new Map();
+    const attributePattern = /([^\s=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
+    let match;
+
+    while ((match = attributePattern.exec(tag))) {
+      attributes.set(
+        match[1].toLowerCase(),
+        match[2] ?? match[3] ?? match[4] ?? "",
+      );
+    }
+
+    if (attributes.get("id") === id && attributes.get("value")) {
+      return attributes.get("value");
+    }
+  }
+
+  throw new Error(`未找到 ${label}`);
+}
+
 class Session {
   constructor() {
     this.cookies = new Map();
@@ -332,17 +353,16 @@ async function login(username, password) {
   const dynamicUrl = mustMatch(tokenPage, /https?:\/\/[^\s'"]+/, "动态登录页");
   await session.text(dynamicUrl);
   const loginUrl = buildPasswordLoginUrl(session.lastUrl || dynamicUrl);
-  const config = await session.json(buildAppConfUrl(loginUrl), { method: "POST" });
+  const loginPage = await session.text(loginUrl);
+  const rsaKey = inputValueById(loginPage, "j_rsaKey", "RSA 公钥");
+  const config = await session.json(
+    buildAppConfUrl(session.lastUrl || loginUrl),
+    { method: "POST" },
+  );
   if (String(config.result) !== "0" || !config.data) {
     throw new Error(config.msg || "登录配置获取失败");
   }
 
-  const loginPage = await session.text(loginUrl);
-  const rsaKey = mustMatch(
-    loginPage,
-    /id=["']j_rsaKey["'][^>]*value=["']([^"']+)/,
-    "RSA 公钥",
-  );
   const loginConfig = config.data;
 
   const body = new URLSearchParams({
